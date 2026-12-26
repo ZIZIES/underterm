@@ -1005,6 +1005,31 @@ class Far(unittest.TestCase):
                 os.kill(old, signal.SIGKILL)
             self.assertNotIn(old, self.carriers(s.path))
 
+    def test_another_network(self):
+        """The kernel says that this machine has another address. A line that is well stays, a dead one is given up at once
+        and not after two seconds of silence."""
+        with Session(size="80x24") as s, self.nested(s, attach="unshare -rn " + ATTACH) as n:
+            s.program.said("ready\r\n")
+            self.shows(n, "ready")
+            here = next(p for p in processes(n.terminal.state()["pid"]) if program(p).startswith("ut-attach"))
+            net = ["nsenter", "-t", str(here), "-U", "-n", "--preserve-credentials", "ip", "address", "add", "dev", "lo"]
+            if subprocess.run(net + ["10.9.0.1/32"], stderr=subprocess.DEVNULL).returncode:
+                self.skipTest("this needs ip, nsenter, and namespaces that anybody may make")
+            old, = self.carriers(s.path)
+            time.sleep(0.6)
+            n.outside.type(b"well?")
+            self.assertEqual(s.program.hears(b"?", 8), b"well?")
+            self.assertEqual(self.carriers(s.path), [old])
+            os.kill(old, signal.SIGSTOP)
+            try:
+                t = time.monotonic()
+                subprocess.run(net + ["10.9.0.2/32"], check=True)
+                n.outside.type(b"lost?")
+                self.assertEqual(s.program.hears(b"?", 8), b"lost?")
+                self.assertLess(time.monotonic() - t, 1)
+            finally:
+                os.kill(old, signal.SIGKILL)
+
     def test_what_it_says(self):
         """A line on the screen says that nothing goes, why, and is gone when it does."""
         with Session(size="80x24") as s:

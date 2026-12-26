@@ -28,6 +28,8 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -118,6 +120,7 @@ static struct {
 	double heard;            /* when anything came last */
 	double due;              /* since when an answer is; 0: none */
 	double pinged;           /* when the PING was sent that waits for its answer; 0: none does */
+	double moved;            /* ... and that this machine has another network is why it was sent; 0: no */
 	double measured, rtt;    /* the way there and back, and when that was found out */
 	int hasty;               /* how often it was taken for dead since the last answer to a PING */
 	int idle;                /* PINGs since anything else happened */
@@ -731,7 +734,7 @@ message(int kind, const unsigned char *p, size_t n)
 	if (kind == K_PONG && con.pinged) {
 		con.measured = now();
 		con.rtt = con.rtt ? con.rtt * 0.8 + (con.measured - con.pinged) * 0.2 : con.measured - con.pinged;
-		con.pinged = con.due = con.hasty = 0;
+		con.pinged = con.moved = con.due = con.hasty = 0;
 	} else {
 		con.idle = 0;
 	}
@@ -865,7 +868,7 @@ disconnect(void)
 	con.pid = 0;
 	forgetframes();
 	con.in.n = con.out.n = con.off = 0;
-	con.due = con.pinged = 0;
+	con.due = con.pinged = con.moved = 0;
 	if (!con.lost)
 		con.lost = t;
 	if (!far() && (!opt.path || con.tries >= LEN(waits) - 1))
@@ -899,7 +902,7 @@ connected(int fd)
 	con.fd = fd;
 	forgetframes();
 	con.in.n = con.out.n = con.off = 0;
-	con.due = con.pinged = 0;
+	con.due = con.pinged = con.moved = 0;
 	con.again = 0;
 	if (opt.from >= 0)
 		con.began = con.heard = now();
@@ -1015,6 +1018,46 @@ hearkeeper(void)
 	understandkeeper();
 }
 
+/* This machine gets or loses an address or a route: the kernel tells everybody who wants to know. */
+static int moves = -1;
+
+static void
+listenmoves(void)
+{
+	struct sockaddr_nl a = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
+		RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE };
+
+	moves = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
+	if (moves >= 0 && bind(moves, (struct sockaddr *)&a, sizeof(a))) {
+		close(moves);
+		moves = -1;
+	}
+}
+
+/* The line may have ended with the network it went through, or it may have nothing to do with it. So it is asked, and gets
+ * only as long for its answer as one takes. */
+static void
+moved(void)
+{
+	char buf[8192];
+	ssize_t r;
+
+	do
+		r = recv(moves, buf, sizeof(buf), 0);
+	while (r > 0 || (r < 0 && errno == ENOBUFS));
+	if (!begun)
+		return;
+	if (con.fd < 0) {
+		con.again = now();
+	} else if (!con.ready) {
+		if (con.tries < 4) /* (or one after the other would never get through) */
+			disconnect();
+	} else if (!con.moved) {
+		ping();
+		con.moved = con.pinged;
+	}
+}
+
 /* Nobody says that a line is dead. This looks, and returns how long there is nothing to do; -1: until something comes. */
 static double
 watchline(double t)
@@ -1030,8 +1073,10 @@ watchline(double t)
 		until = con.began + MAX(opening[MIN(con.tries, LEN(opening) - 1)], 3 * con.took);
 	} else {
 		silent = MIN(MAX(SILENT, 6 * con.rtt) * (1 << MIN(con.hasty, 4)), ANSWER);
-		if (!con.due)
+		if (!con.due && !con.moved)
 			until = con.heard + MIN(QUIET << MIN(con.idle, 4), QUIETEST);
+		else if (con.moved)
+			until = con.moved + (con.rtt ? MAX(4 * con.rtt, 200) : SILENT / 2);
 		else if (!con.pinged)
 			until = con.due + silent / 4; /* the program may not answer. The keeper always does */
 		else
@@ -1751,7 +1796,7 @@ firstanswer(int signals)
 static void
 work(int signals)
 {
-	struct pollfd p[5];
+	struct pollfd p[6];
 	double t, wait;
 
 	raw();
@@ -1773,6 +1818,8 @@ work(int signals)
 		con.fd = opt.fd;
 		say_hello();
 	}
+	if (far())
+		listenmoves();
 	for (;;) {
 		t = now();
 		wait = notice(t);
@@ -1791,10 +1838,13 @@ work(int signals)
 		p[2] = (struct pollfd){ signals, POLLIN, 0 };
 		p[3] = (struct pollfd){ opt.from, POLLIN, 0 };
 		p[4] = (struct pollfd){ con.err, POLLIN, 0 };
-		if (poll(p, 5, wait < 0 ? -1 : (int)wait + 1) < 0 && errno != EINTR)
+		p[5] = (struct pollfd){ moves, POLLIN, 0 };
+		if (poll(p, 6, wait < 0 ? -1 : (int)wait + 1) < 0 && errno != EINTR)
 			leave("poll", strerror(errno), LOST);
 		if (p[2].revents)
 			signalled(signals);
+		if (p[5].revents)
+			moved();
 		if (p[0].revents & ~POLLOUT) {
 			if (!readkeys())
 				_exit(128 + SIGHUP);
