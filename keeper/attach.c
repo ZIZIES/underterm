@@ -91,6 +91,7 @@ static struct {
 	int view, clipboard;
 	int push;
 	int pictures;            /* -1: find out */
+	int predict;             /* PREDICT_AUTO and so on */
 	const char *name;
 } opt = { .from = -1, .fd = -1, .push = 1000, .pictures = -1 };
 
@@ -388,6 +389,7 @@ tellinput(int kind, const unsigned char *p, size_t n)
 	add(&unsure, head, 4);
 	add(&unsure, p, n);
 	msg_end(&unsure, at);
+	view_typed(serial, kind == M_INPUT ? p : NULL, n, now(), &ttyout);
 	if (!con.ready)
 		return;
 	add(&con.out, unsure.p + at, unsure.n - at);
@@ -580,10 +582,14 @@ welcome(const News *n)
 	snprintf(session, sizeof(session), "%s", n->name[0] ? n->name : n->id);
 	if (n->got > 0 && n->got <= serial)
 		arrived(n->got);
-	if (writing)
-		add(&con.out, unsure.p, unsure.n);
 	else
+		view_untyped(&ttyout); /* a keeper that does not know this one counts from nothing */
+	if (writing) {
+		add(&con.out, unsure.p, unsure.n);
+	} else {
 		unsure.n = 0;
+		view_untyped(&ttyout);
+	}
 }
 
 static void
@@ -699,6 +705,10 @@ frame(const unsigned char *p, size_t n)
 	f.early = rowsback < 0 ? -rowsback : 0;
 	f.same = same;
 	same = -1;
+	f.written = get32(p + 8);
+	f.settled = get32(p + 12);
+	f.secret = p[28] & FRAME_SECRET;
+	f.at = now();
 	if (view_frame(p + FRAMEHEAD, n - FRAMEHEAD, &f, &ttyout))
 		return -1;
 	con.first &= !knows;
@@ -735,6 +745,7 @@ message(int kind, const unsigned char *p, size_t n)
 		con.measured = now();
 		con.rtt = con.rtt ? con.rtt * 0.8 + (con.measured - con.pinged) * 0.2 : con.measured - con.pinged;
 		con.pinged = con.moved = con.due = con.hasty = 0;
+		view_line(con.rtt, opt.predict, con.measured, &ttyout);
 	} else {
 		con.idle = 0;
 	}
@@ -1806,6 +1817,7 @@ work(int signals)
 	if (opt.via)
 		firstanswer(signals);
 	view_size(cols, rows);
+	view_line(0, opt.predict, now(), &ttyout);
 	if (opt.pictures)
 		view_pictures(want);
 	takescreen();
@@ -1828,6 +1840,11 @@ work(int signals)
 		sooner(&wait, heal(t));
 		acknowledge();
 		sooner(&wait, watchline(t));
+		if (view_due()) {
+			view_tick(t, &ttyout);
+			flushtty(0);
+			sooner(&wait, view_due() ? MAX(view_due() - t, 0) : -1);
+		}
 		sendout();
 		sooner(&wait, keywait(t));
 		if (con.fd < 0 && opt.from < 0)
@@ -1914,6 +1931,8 @@ usage(void)
 	        "         --view          only look\n"
 	        "         --push N        rows of its history for this terminal's scrollback (1000)\n"
 	        "         --pictures yes|no\n"
+	        "         --predict auto|always|never\n"
+	        "                         what you type is shown before the answer comes: on a slow line (auto)\n"
 	        "         --clipboard     programs may set this terminal's clipboard, if the session allows it\n"
 	        "         --name N        what the others see\n"
 	        "         --fd N          a connection somebody else made\n"
@@ -2004,6 +2023,8 @@ options(int argc, char **argv)
 			opt.name = v;
 		else if (!strcmp(a, "--pictures"))
 			opt.pictures = !strcmp(v, "yes");
+		else if (!strcmp(a, "--predict"))
+			opt.predict = !strcmp(v, "always") ? PREDICT_ALWAYS : !strcmp(v, "never") ? PREDICT_NEVER : PREDICT_AUTO;
 		else
 			usage();
 		i++;

@@ -1,6 +1,7 @@
 """ut-attach: a session in a real terminal. The terminal here is a session of a second keeper, whose client tells exactly
 what is on it; or a bare one, where every byte that ut-attach writes can be looked at."""
 
+import contextlib
 import fcntl
 import itertools
 import json
@@ -1116,6 +1117,254 @@ class Far(unittest.TestCase):
             self.assertEqual(data, struct.pack("<I", 7))
         finally:
             k.close()
+
+
+class Early(unittest.TestCase):
+    """What is typed is shown before the answer is there. The line stands still meanwhile (its carrier is stopped): so what
+    is seen then can only be a guess."""
+
+    FAR = Far()
+
+    def nested(self, s, how="--predict always", command=None):
+        command = command or "exec %s --stdio %s" % (ATTACH, s.path)
+        script = os.path.join(s.folder, "via")
+        with open(script, "w") as f:
+            f.write(command)
+        return Nested(s, options='%s --via "sh %s"' % (how, script), path="")
+
+    @contextlib.contextmanager
+    def still(self, s):
+        """(Not for longer than a second: then the line counts as dead.)"""
+        carrier, = self.FAR.carriers(s.path)
+        os.kill(carrier, signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            os.kill(carrier, signal.SIGCONT)
+
+    def line_of(self, client):
+        """The row that the cursor is in."""
+        screen = client.screen
+        return "".join(screen.text()[screen.seen()[2]:][:1]).rstrip()
+
+    def line(self, n):
+        return self.line_of(n.outside)
+
+    def sees(self, n, text, x=None, timeout=5):
+        n.outside.until(lambda _: self.line(n) == text and x in (None, n.outside.screen.seen()[1]), timeout, "not %r" % text)
+
+    def never(self, n, *texts, seconds=0.4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            n.outside.step(0.02)
+            for text in texts:
+                self.assertFalse(any(text in row for row in n.outside.screen.text()), text)
+
+    def test_before_the_answer(self):
+        with Session("printf 'say: '; exec cat", size="80x24") as s, self.nested(s) as n:
+            inside = s.client(80, 24)
+            self.sees(n, "say:")
+            n.outside.type(b"a")
+            self.sees(n, "say: a", 6)
+            inside.quiet(0.1)
+            with self.still(s):
+                n.outside.type("b漢 cé".encode())
+                self.sees(n, "say: ab漢 cé", 12, 0.6)
+                n.outside.type(b"\x7f\x7f")
+                self.sees(n, "say: ab漢", 10, 0.6)
+                inside.quiet(0.05)
+                self.assertEqual(inside.screen.text()[0].rstrip(), "say: a")
+            inside.until(lambda c: self.line_of(c) == "say: ab漢")
+            n.same(inside)
+            n.outside.type(b"\r")
+            inside.until(lambda c: "ab漢" in c.screen.text()[1])
+            n.same(inside)
+
+    def test_nothing_that_is_hidden(self):
+        """A line that is not echoed, and one with a star for each character; also behind a line that was echoed."""
+        with Session("printf 'name: '; read n; printf 'password: '; stty -echo; read x; stty echo; echo; printf 'more: '; read y", size="80x24") as s, \
+                self.nested(s) as n:
+            self.sees(n, "name:")
+            n.outside.type(b"m")
+            self.sees(n, "name: m")
+            n.outside.type(b"e\r")
+            self.sees(n, "password:")
+            for key in b"hunt":
+                with self.still(s):
+                    n.outside.type(bytes([key]))
+                    self.never(n, "password: " + chr(key), "hu", seconds=0.2)
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("pin: ")
+            self.sees(n, "pin:")
+            for i, key in enumerate("71x4"):
+                with self.still(s):
+                    n.outside.type(key.encode())
+                    self.never(n, key, seconds=0.2)
+                s.program.hears(key.encode())
+                s.program.said("*")
+                self.sees(n, "pin: " + "*" * (i + 1))
+
+    def test_typed_before_the_question(self):
+        """What is typed after Enter is for a line that nobody has seen yet."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("name: ")
+            self.sees(n, "name:")
+            n.outside.type(b"m")
+            s.program.hears(b"m")
+            s.program.said("m")
+            self.sees(n, "name: m")
+            with self.still(s):
+                n.outside.type(b"e")
+                self.sees(n, "name: me", timeout=0.5)
+                n.outside.type(b"\r")
+                n.outside.type(b"Z")
+                n.outside.type(b"Q")
+                self.never(n, "Z", "Q", seconds=0.3)
+            s.program.hears(b"ZQ")
+            s.program.said("e\r\npassword: ")
+            self.sees(n, "password:")
+            self.never(n, "Z", "Q")
+
+    def test_wrong(self):
+        """The program does something else, or nothing at all."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            inside = s.client(80, 24)
+            s.program.said("$ ")
+            self.sees(n, "$")
+            n.outside.type(b"a")
+            s.program.hears(b"a")
+            s.program.said("a")
+            self.sees(n, "$ a")
+            n.outside.type(b"b")
+            self.sees(n, "$ ab", 4)
+            s.program.hears(b"b")
+            self.sees(n, "$ a", 3)  # (by itself, nobody said anything)
+            # one that was wrong ends it, until the line has echoed again
+            with self.still(s):
+                n.outside.type(b"c")
+                self.never(n, "ac")
+            s.program.hears(b"c")
+            s.program.said("c")
+            self.sees(n, "$ ac", 4)
+            n.outside.type(b"d")
+            self.sees(n, "$ acd", 5)
+            s.program.hears(b"d")
+            s.program.said("\r\033[KNO")
+            self.sees(n, "NO", 2)
+            inside.quiet(0.1)
+            n.same(inside)
+
+    def test_late(self):
+        """What the program takes long to answer is underlined."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            inside = s.client(80, 24)
+            s.program.said("$ ")
+            self.sees(n, "$")
+            n.outside.type(b"a")
+            s.program.hears(b"a")
+            s.program.said("a")
+            self.sees(n, "$ a")
+            inside.quiet(0.1)
+            before = inside.screen.seen()[0][0]
+            with self.still(s):
+                n.outside.type(b"b")
+                self.sees(n, "$ ab", 4, 0.3)
+                was = n.outside.screen.seen()[0][0]
+                n.outside.until(lambda c: c.screen.seen()[0][0] != was, 0.6, "it is not underlined")
+                self.sees(n, "$ ab", 4)
+            s.program.hears(b"b")
+            s.program.said("b")
+            inside.quiet(0.1)
+            self.assertNotEqual(inside.screen.seen()[0][0], before)
+            n.same(inside)
+
+    def test_scrollback(self):
+        """No guess gets there, not even when the row it is in goes at that moment."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("\r\n" * 30)
+            for i in range(30):
+                s.program.said("%02d$ " % i)
+                self.sees(n, "%02d$" % i)
+                n.outside.type(b"a")
+                s.program.hears(b"a")
+                s.program.said("a")
+                self.sees(n, "%02d$ a" % i)
+                n.outside.type(b"b")
+                self.sees(n, "%02d$ ab" % i)
+                s.program.hears(b"b")
+                s.program.said("\r\n" * (1 + i % 3 * 12))
+            n.outside.quiet(0.3)
+            rows = [re.sub("\033\\[[0-9;:]*m", "", row).rstrip() for row in n.outside.rows(0, 2000)[2]] + [row.rstrip() for row in n.outside.screen.text()]
+            self.assertEqual([row for row in rows if "$" in row], ["%02d$ a" % i for i in range(30)])
+
+    def test_leaving(self):
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("$ ")
+            self.sees(n, "$")
+            n.outside.type(b"a")
+            s.program.hears(b"a")
+            s.program.said("a")
+            self.sees(n, "$ a")
+            n.outside.type(b"b")
+            self.sees(n, "$ ab")
+            n.outside.type(b"\x1cd")
+            self.assertEqual(n.over(), 0)
+            self.assertIn("$ a", [row.rstrip() for row in n.outside.screen.text()])
+
+    def test_line_breaks(self):
+        with Session("printf '$ '; exec cat", size="80x24") as s, self.nested(s) as n:
+            inside = s.client(80, 24)
+            self.sees(n, "$")
+            n.outside.type(b"a")
+            self.sees(n, "$ a")
+            for i in range(5):
+                carrier, = self.FAR.carriers(s.path)
+                os.kill(carrier, signal.SIGSTOP)
+                n.outside.type(b"xy")
+                self.sees(n, "$ a" + "xy" * (i + 1), timeout=0.6)
+                os.kill(carrier, signal.SIGKILL)
+                inside.until(lambda c: self.line_of(c) == "$ a" + "xy" * (i + 1))
+                n.outside.until(lambda _: self.FAR.carriers(s.path) not in ([], [carrier]))
+                n.same(inside)
+
+    def test_when(self):
+        """By itself only on a line that is slow; and never, if that was said."""
+        relay = ("import os, sys, threading, time, queue, subprocess\n"
+                 "p = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                 "def way(a, b):\n"
+                 "    q = queue.Queue()\n"
+                 "    def late():\n"
+                 "        while True:\n"
+                 "            t, d = q.get()\n"
+                 "            time.sleep(max(t + float(sys.argv[1]) - time.monotonic(), 0))\n"
+                 "            if not d: os._exit(0)\n"
+                 "            os.write(b, d)\n"
+                 "    threading.Thread(target=late).start()\n"
+                 "    while d := os.read(a, 65536): q.put((time.monotonic(), d))\n"
+                 "    q.put((time.monotonic(), b''))\n"
+                 "threading.Thread(target=way, args=(0, p.stdin.fileno())).start()\n"
+                 "way(p.stdout.fileno(), 1)\n")
+        for how, delay, early in (("", 0.15, True), ("--predict auto", 0, False), ("--predict never", 0.15, False)):
+            with self.subTest(how=how, delay=delay), Session("printf '$ '; exec cat", size="80x24") as s:
+                with open(os.path.join(s.folder, "relay.py"), "w") as f:
+                    f.write(relay)
+                command = "exec %s --stdio %s" % (ATTACH, s.path)
+                if delay:
+                    command = "exec python3 -I %s/relay.py %s %s --stdio %s" % (s.folder, delay, ATTACH, s.path)
+                with self.nested(s, how, command) as n:
+                    self.sees(n, "$")
+                    n.outside.type(b"a")
+                    self.sees(n, "$ a")
+                    n.outside.quiet(0.5)
+                    if not delay:
+                        with self.still(s):
+                            n.outside.type(b"b")
+                            self.never(n, "ab")
+                        continue
+                    t = time.monotonic()
+                    n.outside.type(b"b")
+                    self.sees(n, "$ ab")
+                    (self.assertLess if early else self.assertGreater)(time.monotonic() - t, 0.2)
 
 
 class Devices(unittest.TestCase):

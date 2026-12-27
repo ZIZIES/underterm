@@ -6,6 +6,7 @@
 #
 # Twice: as they are, with the sandbox; and with the address and undefined-behaviour sanitizers, which cannot be had
 # together with it. Then random bytes. Needs python3 and, for the tests with real programs, less, nvim, htop and tmux.
+# UT_PAGE: the folder with the browser's client, if it is there (predict.js): what is typed is shown early by the same rule.
 # JOBS: how many at once (4). OUT: a folder for what they say, kept; else it is kept only if something is wrong.
 cd "$(dirname "$0")" || exit 1
 out=${OUT:-$(mktemp -d /tmp/utk-out-XXXXXX)}
@@ -49,6 +50,7 @@ once() {
 run plain ut-keeper ut-attach "--sandbox full"
 run sanitized ut-keeper-san ut-attach-san "--sandbox off"
 once fuzz-view ../obj-san/fuzz-view "$seconds"
+[ -z "$UT_PAGE" ] || once predict node predict.mjs ../obj-san/predict-run "$UT_PAGE" "$seconds"
 once fuzz python3 fuzz.py "$seconds"
 once fuzz-attach python3 fuzz-attach.py "$seconds"
 

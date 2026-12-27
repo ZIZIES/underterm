@@ -17,6 +17,8 @@
 #include "../view.h"
 
 #define LEN(a) (sizeof(a) / sizeof(a)[0])
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) < (b) ? (b) : (a))
 #define PICK(a) (a)[pick(LEN(a))]
 
 static uint64_t rnd;
@@ -340,6 +342,40 @@ window(Buf *out, int cols)
 	}
 }
 
+/* What is typed is shown before the frame that has it; also that may be nothing but what view.c writes itself. */
+static double ms;
+static uint32_t typed;
+
+static void
+type(Buf *out)
+{
+	static const char *const some[] = { "a", "b", "a", " ", "*", "\x7f", "\033[D", "\033[C", "\r", "\033[A", "\xe4\xb8\xad", "\xcc\x81", "\xf0\x9f\x91\x8d", "\xc2\x9b", "\xff", "xyz" };
+	const char *s = PICK(some);
+
+	ms += pick(100);
+	switch (pick(12)) {
+	case 0:
+		view_line(pick(300), pick(3), ms, out);
+		break;
+	case 1:
+		view_typed(++typed, NULL, 0, ms, out);
+		break;
+	case 2:
+		if (view_due() > 0)
+			ms = MAX(ms, view_due());
+		view_tick(ms, out);
+		if (view_due() && view_due() <= ms)
+			wrong("it is due again at once", out, 0);
+		break;
+	case 3:
+		if (!pick(10))
+			view_untyped(out);
+		break;
+	default:
+		view_typed(++typed, (const unsigned char *)s, strlen(s), ms, out);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -373,6 +409,8 @@ main(int argc, char **argv)
 		} else if (!pick(20)) {
 			window(&out, cols);
 		}
+		for (i = pick(3) ? 0 : pick(8); i > 0; i--)
+			type(&out);
 		if (!pick(100)) {
 			cols = 1 + pick(pick(10) ? 120 : 1000);
 			rows = 1 + pick(pick(10) ? 40 : 250);
@@ -393,7 +431,9 @@ main(int argc, char **argv)
 			view_joins = pick(2);
 		}
 		f = (Frame){ .cols = cols, .rows = rows, .reset = reset, .cut = !pick(20), .show = pick(20) != 0, .push = pick(4) != 0,
-			.told = !pick(10), .early = pick(10) ? 0 : pick(rows + 9), .same = pick(10) ? -1 : (int)pick(rows + 9) };
+			.told = !pick(10), .early = pick(10) ? 0 : pick(rows + 9), .same = pick(10) ? -1 : (int)pick(rows + 9),
+			.written = typed - MIN(typed, pick(4)), .secret = !pick(20), .at = ms };
+		f.settled = f.written - MIN(f.written, pick(4));
 		r = view_frame(in.p, in.n, &f, &out);
 		refused += r < 0;
 		if (r < 0 && good && reset)
@@ -409,7 +449,14 @@ main(int argc, char **argv)
 		check(&out);
 		out.n = 0;
 		whole = f.show && !f.cut;
-		f = (Frame){ .cols = cols, .rows = rows, .show = 1, .push = 1, .same = -1 };
+		f = (Frame){ .cols = cols, .rows = rows, .show = 1, .push = 1, .same = -1, .written = typed, .settled = typed, .at = ms += 2000 };
+		/* (what was typed and never answered goes away with it) */
+		if (!r && whole) {
+			if (view_frame(in.p, 0, &f, &out))
+				wrong("an empty frame was refused", &out, 0);
+			check(&out);
+			out.n = 0;
+		}
 		if (!r && whole && (view_frame(in.p, 0, &f, &out) || out.n))
 			wrong("nothing had changed", &out, 0);
 	}

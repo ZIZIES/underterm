@@ -3,7 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cell.h"
 #include "gen/width.h"
+#include "predict.h"
 #include "proto.h"
 #include "view.h"
 
@@ -12,13 +14,11 @@
 #define LEN(a) (int)(sizeof(a) / sizeof(a)[0])
 
 enum {
-	TEXTS = 0x110000,        /* a cell's text from here on is a place in texts[] */
 	MOSTTEXT = 256,          /* bytes of a cell's text: 32 characters at most */
 	MOSTLINK = 3 * 4096,     /* and of an address: %XX for each byte of the longest that a frame can have */
 	MOSTPICTURES = 512,      /* at a time in the terminal, */
 	PLACEHOLDER = 0x10eeee,
-	EMOJI = 0xfe0f,          /* the mark that makes one two cells wide */
-	NOCOLOUR = -1
+	EMOJI = 0xfe0f           /* the mark that makes one two cells wide */
 };
 #define PICTUREBYTES (128u << 20) /* and their data */
 #define NOWHERE (-1)
@@ -26,19 +26,6 @@ enum {
 #define ANYWHERE (1 << 20)
 
 uint16_t diacritic_to_num(uint32_t code); /* ../rowcolumn_diacritics_helpers.c */
-
-/* A cell, or which half of a wide character. LOST: the other half was written over, and what a terminal shows there
- * then is its own idea. */
-enum { NARROW, LEFT, RIGHT, LOST };
-
-typedef struct {
-	uint32_t text;           /* a character, or TEXTS + n; 0 in a right half */
-	uint32_t link;           /* texts[link]; 0: none */
-	int32_t fg, bg, line;    /* NOCOLOUR, 0-255, or 1 << 24 | rgb */
-	uint16_t looks;          /* 1 << n for SGR n */
-	uint8_t under;           /* the underline's style, 1 to 5 */
-	uint8_t half;
-} Cell;
 
 typedef struct {
 	Cell *c;
@@ -126,6 +113,9 @@ static Cell *note;               /* a line that says something about the connect
 static int notey = NOWHERE;      /* the terminal's row it is in */
 static int hid = NOWHERE;        /* ... was in when the window got another size: what it hid went nowhere */
 static int joins;                /* it became too long for a row then, and the window begins with its end */
+static Cell *foreseen;             /* the cursor's row with what was typed and is not answered yet (predict.c), */
+static int foreseeny = NOWHERE;     /* ... which one of the session's that is, */
+static int foreseenx;               /* ... and the cursor in it */
 
 /* ---- texts: what does not fit in a number ---- */
 
@@ -144,17 +134,22 @@ hash(const char *s, size_t n)
 }
 
 static void
+usecells(const Cell *c, int n)
+{
+	for (; n > 0; n--, c++) {
+		if (c->text >= TEXTS)
+			texts[c->text - TEXTS].used = 1;
+		texts[c->link].used = 1;
+	}
+}
+
+static void
 useall(const Grid *g)
 {
-	int x, y;
+	int y;
 
-	for (y = 0; y < g->rows; y++) {
-		for (x = 0; x < g->cols; x++) {
-			if (g->row[y].c[x].text >= TEXTS)
-				texts[g->row[y].c[x].text - TEXTS].used = 1;
-			texts[g->row[y].c[x].link].used = 1;
-		}
-	}
+	for (y = 0; y < g->rows; y++)
+		usecells(g->row[y].c, g->cols);
 }
 
 /* What no cell holds any more goes. */
@@ -168,6 +163,9 @@ sweep(void)
 	useall(&grid);
 	useall(&shown);
 	useall(&hidden);
+	predict_cells(usecells);
+	if (foreseeny != NOWHERE)
+		usecells(foreseen, grid.cols);
 	texts[pen.link].used = texts[ink.link].used = 1;
 	for (i = 1; i < ntexts; i++) {
 		if (texts[i].used || !texts[i].s)
@@ -543,7 +541,7 @@ wanted(int x, int y)
 	y += oy;
 	if (x >= grid.cols || y >= grid.rows)
 		return c;
-	l = grid.row[y].c;
+	l = y == foreseeny ? foreseen : grid.row[y].c;
 	c = l[x];
 	/* no half of a wide character at the edge */
 	if ((c.half == LEFT && (x + 1 >= grid.cols || l[x+1].half != RIGHT || x + 1 - ox >= shown.cols)) ||
@@ -826,6 +824,13 @@ follow(void)
 	endin();
 }
 
+/* The session's cursor, as it is to be shown. */
+static int
+cursor(void)
+{
+	return foreseeny == NOWHERE ? cx : foreseenx;
+}
+
 /* What is written up to finish() appears in one go, in terminals that know how to do that. In others no cursor runs
  * around. */
 static void
@@ -847,7 +852,7 @@ begin(Buf *b)
 static void
 finish(void)
 {
-	int visible = state.cursor && cx - ox < shown.cols && cy - oy < shown.rows;
+	int cx = cursor(), visible = state.cursor && cx - ox < shown.cols && cy - oy < shown.rows;
 
 	plain();
 	tellcolours();
@@ -1278,7 +1283,7 @@ flow(int n)
 static void
 paint(void)
 {
-	int y, to, had;
+	int cx = cursor(), y, to, had;
 	Up u;
 
 	follow();
@@ -1684,17 +1689,113 @@ escape(const char *p, const char *e, size_t *used)
 	return osc(p + 2, s);
 }
 
+/* ---- what is typed, before its answer ---- */
+
+static void
+screen(Screen *s)
+{
+	*s = (Screen){ .row = cy < grid.rows ? grid.row[cy].c : NULL, .cols = grid.cols, .x = cx, .y = cy, .visible = state.cursor };
+}
+
+static void
+think(double t)
+{
+	Guess g;
+	int x;
+
+	foreseeny = NOWHERE;
+	if (stale || cut || !predict_guess(&g, t) || g.cols != grid.cols || g.y != cy || cy >= grid.rows)
+		return;
+	if (!(foreseen = realloc(foreseen, grid.cols * sizeof(Cell))))
+		abort();
+	memcpy(foreseen, grid.row[cy].c, grid.cols * sizeof(Cell));
+	for (x = 0; x < g.reach; x++) {
+		foreseen[x] = g.cells[x];
+		if (g.late && g.cells[x].text != grid.row[cy].c[x].text && g.cells[x].text != ' ') {
+			foreseen[x].looks |= 1 << 4;
+			foreseen[x].under = 1;
+			foreseen[x].line = NOCOLOUR;
+		}
+	}
+	foreseeny = cy;
+	foreseenx = g.x;
+}
+
+/* Only the cursor's row is painted. How the last frame went about is still what the terminal may have to undo. */
+static void
+showahead(double t, Buf *b)
+{
+	int was[] = { flowed, deepest, climbs, edges, asked };
+
+	if (!predict_changed())
+		return;
+	think(t);
+	if (stale || cut || fresh || !shown.rows || !grid.rows || told.alt != state.alt)
+		return;
+	begin(b);
+	paint();
+	asked = 0;
+	finish();
+	flowed = was[0];
+	deepest = was[1];
+	climbs = was[2];
+	edges = was[3];
+	asked = was[4];
+}
+
+void
+view_typed(uint32_t serial, const unsigned char *p, size_t n, double t, Buf *b)
+{
+	Screen s;
+
+	screen(&s);
+	predict_typed(serial, p, n, &s, t);
+	showahead(t, b);
+}
+
+void
+view_line(double rtt, int how, double t, Buf *b)
+{
+	predict_line(rtt, how, t);
+	showahead(t, b);
+}
+
+void
+view_untyped(Buf *b)
+{
+	predict_forget();
+	showahead(0, b);
+	foreseeny = NOWHERE;
+}
+
+double
+view_due(void)
+{
+	return predict_due();
+}
+
+void
+view_tick(double t, Buf *b)
+{
+	Screen s;
+
+	screen(&s);
+	predict_tick(&s, t);
+	showahead(t, b);
+}
+
 int
 view_frame(const unsigned char *p, size_t n, const Frame *f, Buf *b)
 {
 	const unsigned char *e = p + n;
 	int cols = f->cols, rows = f->rows, i;
+	Screen s;
 	uint32_t u;
 	size_t len;
 
 	if ((paints = f->show))
 		begin(b);
-	notey = NOWHERE; /* (nothing of it goes into the scrollback) */
+	notey = foreseeny = NOWHERE; /* (nothing of these goes into the scrollback) */
 	pushes = f->push && paints;
 	stale = !paints;
 	apart = 1;
@@ -1743,6 +1844,13 @@ view_frame(const unsigned char *p, size_t n, const Frame *f, Buf *b)
 	/* nothing stays open for the next one */
 	if (top || bottom != rows - 1 || pen.link || pen.looks || pen.fg != NOCOLOUR || pen.bg != NOCOLOUR)
 		return -1;
+	/* (with half of the screen nobody can say what was answered) */
+	if (!cut) {
+		screen(&s);
+		predict_frame(f->written, f->settled, f->secret, &s, f->at);
+		predict_changed();
+		think(f->at);
+	}
 	if (!paints)
 		return 0;
 	anew = !state.alt;
@@ -1989,6 +2097,7 @@ view_leave(Buf *b)
 {
 	int i, x, y, used;
 
+	view_untyped(b);
 	if (fresh)
 		view_repaint(0, b);
 	view_note(NULL, b);

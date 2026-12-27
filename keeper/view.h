@@ -39,6 +39,9 @@ typedef struct {
 	int early;              /* so many rows at the top went there before, and came back to the session's screen */
 	int same;               /* rows from this one on are others now than the last time that the main screen was shown; -1: that
 	                         * can be seen */
+	uint32_t written, settled; /* the program was given what was typed up to here; and had its time to answer it */
+	int secret;             /* it reads something that is not to be seen */
+	double at;              /* the time, in ms */
 } Frame;
 /* A frame. -1: there is something in it that does not belong there. */
 int view_frame(const unsigned char *p, size_t n, const Frame *, Buf *out);
@@ -76,6 +79,17 @@ void view_lift(int rows, Buf *out);
 void view_skip(Up up);
 /* The terminal shows its main screen again, as it is: the next frame paints it. */
 void view_back(Buf *out);
+/* Input was sent, with its number: what the program will most likely show for it is shown already (predict.h). p is NULL
+ * for what is no text. */
+void view_typed(uint32_t serial, const unsigned char *p, size_t n, double t, Buf *out);
+/* Nothing is known any more of what was typed. */
+void view_untyped(Buf *out);
+/* The line to the keeper and back takes so long. how: only when that is long enough to be noticed, always, or never. */
+enum { PREDICT_AUTO, PREDICT_ALWAYS, PREDICT_NEVER };
+void view_line(double rtt, int how, double t, Buf *out);
+/* When that changes without a frame, 0: it does not; and then. */
+double view_due(void);
+void view_tick(double t, Buf *out);
 /* A PICTURE message, without its kind. */
 int view_picture(const unsigned char *p, size_t n, Buf *out);
 /* Another connection: what was asked for in the old one and did not come is asked for once more. */

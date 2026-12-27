@@ -43,8 +43,9 @@ $(O)/sandbox.o: keeper.h sandbox.h
 $(O)/proto.o: proto.h frame.h
 $(O)/where.o: where.h
 $(O)/ut-keeper.o: frame.h keeper.h proto.h sandbox.h where.h
-$(O)/view.o: frame.h proto.h view.h gen/width.h
-$(O)/attach.o: frame.h proto.h view.h where.h
+$(O)/view.o: cell.h frame.h predict.h proto.h view.h gen/width.h
+$(O)/predict.o: cell.h predict.h proto.h view.h gen/width.h
+$(O)/attach.o: cell.h frame.h predict.h proto.h view.h where.h
 $(O)/%.o: %.c Makefile ../config.mk | $(O)
 	$(CC) $(FLAGS) -c $< -o $@
 
@@ -60,18 +61,22 @@ keeper-libs:
 
 ut-keeper$(B): $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ)
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ) $(LIBS) $(LDFLAGS)
-ATTACHOBJ = $(O)/attach.o $(O)/view.o $(O)/where.o $(O)/proto.o $(O)/diacritics.o
+ATTACHOBJ = $(O)/attach.o $(O)/view.o $(O)/predict.o $(O)/where.o $(O)/proto.o $(O)/diacritics.o
 ut-attach$(B): $(ATTACHOBJ)
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(ATTACHOBJ) $(LDFLAGS)
 
 # (memmove of nothing from NULL is no mistake that matters: C2y allows it)
 sanitized:
 	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute" \
-		ut-keeper-san ut-attach-san obj-san/fuzz-view
+		ut-keeper-san ut-attach-san obj-san/fuzz-view obj-san/predict-run
+
+# predict.c by itself, to compare it with the browser's (tests/predict.mjs)
+$(O)/predict-run: tests/predict-run.c $(O)/predict.o $(O)/proto.o
+	$(CC) $(FLAGS) -pie -o $@ tests/predict-run.c $(O)/predict.o $(O)/proto.o
 
 # frames from a keeper that lies, for ut-attach
-$(O)/fuzz-view: tests/fuzz-view.c $(O)/view.o $(O)/proto.o $(O)/diacritics.o
-	$(CC) $(FLAGS) -pie -o $@ tests/fuzz-view.c $(O)/view.o $(O)/proto.o $(O)/diacritics.o
+$(O)/fuzz-view: tests/fuzz-view.c $(O)/view.o $(O)/predict.o $(O)/proto.o $(O)/diacritics.o
+	$(CC) $(FLAGS) -pie -o $@ tests/fuzz-view.c $(O)/view.o $(O)/predict.o $(O)/proto.o $(O)/diacritics.o
 
 check: all sanitized
 	sh tests/run.sh
