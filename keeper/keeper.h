@@ -66,6 +66,9 @@ struct keeper_options {
  * the length is the JSON's:
  *   'C' u32 length, JSON {"write":true,"client":3}, with one descriptor
  *       (SCM_RIGHTS): a client's connection. Without write it may only watch.
+ *       The parent may keep the descriptor and end the connection with
+ *       shutdown(). The keeper does the same when it is done with a client.
+ *       When a keeper has crashed, the parent has to.
  *   'X' u32 length, JSON {"status":0} or {"signal":9}: the program ended.
  *   'Q' (nothing else): hang up now.
  * What it reads, whenever any of it changes:

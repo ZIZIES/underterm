@@ -271,7 +271,7 @@ systemcalls(void)
 		LOAD(nr),
 		/* the terminal, the parent and the clients */
 		ALLOW(SYS_read), ALLOW(SYS_write), ALLOW(SYS_ppoll), ALLOW(SYS_recvmsg), ALLOW(SYS_sendmsg),
-		ALLOW(SYS_close),
+		ALLOW(SYS_close), ALLOW(SYS_shutdown),
 		/* memory (mmap below) */
 		ALLOW(SYS_brk), ALLOW(SYS_munmap), ALLOW(SYS_mremap), ALLOW(SYS_madvise),
 		/* the clock, where the kernel does not give it without a call */

@@ -358,6 +358,15 @@ sizeowner(void)
 	return o;
 }
 
+/* The parent may have kept a connection's descriptor, to be able to end it. Then closing ours tells the client
+ * nothing, so it is ended first. */
+static void
+hangup(int fd)
+{
+	shutdown(fd, SHUT_RDWR);
+	close(fd);
+}
+
 static void
 newclient(int fd, int write, int number, double t)
 {
@@ -372,7 +381,7 @@ newclient(int fd, int write, int number, double t)
 		complain(&none, "this session has as many clients as it can have", "limit", t);
 		sendout(fd, &none.out, &none.off, &broken);
 		free(none.out.p);
-		close(fd);
+		hangup(fd);
 		return;
 	}
 	memset(c, 0, sizeof(*c));
@@ -393,7 +402,7 @@ dropclient(Client *c, double t)
 	}
 	if (c->focused)
 		setfocus(c, 0);
-	close(c->fd);
+	hangup(c->fd);
 	shadow_free(c->shadow);
 	find_free(c->find);
 	free(c->in.p);
@@ -1431,7 +1440,7 @@ order(const unsigned char *p, size_t n, double t)
 	if (json_read(p + 5, len, ordermember, &o)) {
 		fprintf(stderr, "keeper: the parent sent no JSON\n");
 		if (fd >= 0)
-			close(fd);
+			hangup(fd);
 	} else if (p[0] == 'C' && fd >= 0) {
 		newclient(fd, o.write, o.client, t);
 	} else if (p[0] == 'X') {
@@ -1479,7 +1488,7 @@ hearparent(double t)
 				if (parent.nfds < LEN(parent.fds))
 					parent.fds[parent.nfds++] = fd;
 				else
-					close(fd);
+					hangup(fd);
 			}
 		}
 		memcpy(buf_more(&parent.in, r), buf, r);
