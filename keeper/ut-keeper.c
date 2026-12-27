@@ -116,6 +116,7 @@ static void
 startprogram(char **args, const char *term)
 {
 	struct winsize w = { opt.rows, opt.cols, opt.cols * 9, opt.rows * 18 };
+	struct termios t;
 	int slave;
 
 	s.master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -124,6 +125,11 @@ startprogram(char **args, const char *term)
 	/* (without a path: which /dev/pts is mounted here does not matter) */
 	if ((slave = ioctl(s.master, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0)
 		quit("the terminal's other side");
+	/* a backspace takes away a character, not a byte of it, in lines that the kernel edits */
+	if (!tcgetattr(slave, &t)) {
+		t.c_iflag |= IUTF8;
+		tcsetattr(slave, TCSANOW, &t);
+	}
 	if ((s.program = fork()) < 0)
 		quit("fork");
 	if (!s.program)

@@ -1124,6 +1124,14 @@ class Standalone(unittest.TestCase):
     def files(self):
         return sorted(os.listdir(os.path.join(self.folder, "underterm")))
 
+    def test_backspace_in_a_line_of_the_kernels(self):
+        """A character of several bytes goes as one. (Of a wide one the kernel takes only one column away: that is its own.)"""
+        with Session("read x; printf '%s' \"$x\" | od -An -tx1; read y") as s:
+            client = s.client(80, 24)
+            client.type("aéé\x7f\x7fb漢\x7f\r".encode())
+            client.until(lambda c: any(row.strip() == "61 62" for row in c.screen.text()), what="read got something else")
+            self.assertTrue(client.screen.text()[0].startswith("ab"))
+
     def test_new_list_end(self):
         self.assertEqual(self.list(), {})
         one = self.new("--name", "one", "--size", "90x20", "--", "sh", "-c", "echo 'here it is'; exec cat")
