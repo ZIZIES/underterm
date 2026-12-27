@@ -665,13 +665,13 @@ grwl_draw(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, int dw,
 	ys = (double)ph / (dh > 1 ? dh : 1);
 
 	if (reverse) {
-		/* every bit inverted, as GXcopyInverted */
+		/* every bit inverted, as GXcopyInverted, but the picture stays solid */
 		if (!(inv = pixman_image_create_bits(PIXMAN_a8r8g8b8, pw, ph, NULL, 0)))
 			return;
 		from = pixman_image_get_data(pix);
 		to = pixman_image_get_data(inv);
 		for (i = 0; i < n; i++)
-			to[i] = ~from[i];
+			to[i] = ~from[i] | 0xff000000;
 		pix = inv;
 	}
 	pixman_transform_init_scale(&t, pixman_double_to_fixed(xs),
